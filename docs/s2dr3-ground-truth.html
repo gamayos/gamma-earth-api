@@ -138,6 +138,10 @@
 
         #footer > div:empty { display: none; }
 
+        #attribution a {
+            color: inherit;
+        }
+
         #coords.copied {
             background-color: #3887be;
             color: #fff;
@@ -260,8 +264,11 @@
     // Usage:
     //   NAIP (US only):  s2dr3-ground-truth.html?ds=<dataset id>&gt=naip&naip=<year>#<zoom>/<lat>/<lon>
     //   Vantor:          s2dr3-ground-truth.html?ds=<dataset id>&gt=vantor&vantor=<event>/<acquisition id>#<zoom>/<lat>/<lon>
+    //   IGN (France):    s2dr3-ground-truth.html?ds=<dataset id>&gt=ign&ign=<flight date YYYY-MM-DD>#<zoom>/<lat>/<lon>
     // Panels, left to right: Sentinel-2, S2DR3, ground truth. All three pan and zoom together.
     // gt defaults to naip, and naip defaults to the dataset's year.
+    // IGN serves its latest BD ORTHO flight only, so the ign date is the flight date shown
+    // for the area. Check it on cartes.gouv.fr (Photographies aériennes, layer info) first.
     const TILE_ROOT = 'https://kgbbmarmdgv53gdb47pls2v2oe0qotcs.lambda-url.eu-central-1.on.aws/cog/tiles/WebMercatorQuad';
     const BUCKET = 's3://s2dr3-output-prod';
     const PC_API = 'https://planetarycomputer.microsoft.com/api';
@@ -273,9 +280,17 @@
     const VANTOR_SATELLITES = { GE01: 'GeoEye-1', WV01: 'WorldView-1', WV02: 'WorldView-2', WV03: 'WorldView-3', WV04: 'WorldView-4' };
     const ID_PATTERN = /^([A-Z]{2})-(T[0-9A-Z]{5}-[0-9a-f]+-(\d{4})(\d{2})(\d{2}))$/;
     const VANTOR_PATTERN = /^([A-Za-z0-9_-]+)\/([0-9A-Fa-f]{16})$/;
+    // IGN Géoplateforme WMTS, Web Mercator grid (PM). ORTHOIMAGERY.ORTHOPHOTOS is the latest BD ORTHO, 20 cm.
+    const IGN_WMTS = 'https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0' +
+        '&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&FORMAT=image/jpeg' +
+        '&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}';
+    const IGN_DATASET = 'https://cartes.gouv.fr/rechercher-une-donnee/dataset/IGNF_BD-ORTHO';
+    const ETALAB_LICENCE = 'https://www.etalab.gouv.fr/licence-ouverte-open-licence/';
+    const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
     const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const EXAMPLES = 'for example ?ds=ES-T30SYJ-f07fe154a-20241110&gt=vantor&vantor=Floods-Spain-Oct24/1030010108767300#15/39.42/-0.41 ' +
-        'or ?ds=US-T14SLH-a67a025e5-20230714&gt=naip&naip=2023#14/37.97/-100.87';
+        'or ?ds=US-T14SLH-a67a025e5-20230714&gt=naip&naip=2023#14/37.97/-100.87 ' +
+        'or ?ds=FR-T31TCJ-5541476b6-20250618&gt=ign&ign=2025-06-16#15/43.3834/1.3108';
     const EMPTY_STYLE = { version: 8, sources: {}, layers: [] };
 
     function showError(message) {
@@ -411,6 +426,45 @@
             detail: gsd ? `${formatDate(first.datetime)} · ${gsd} m` : formatDate(first.datetime),
             attribution: '© Vantor Open Data (CC BY-NC 4.0)'
         };
+    }
+
+    // IGN BD ORTHO (France): the latest aerial flight, from the Géoplateforme WMTS.
+    // Licence Ouverte (Etalab 2.0) asks for the source and the date of the data reused.
+    async function ignSource(flightDate) {
+        const [, year, month, day] = DATE_PATTERN.exec(flightDate);
+        return {
+            sources: [{ tiles: [IGN_WMTS], maxzoom: 19 }],
+            title: 'IGN BD ORTHO®',
+            detail: `${formatDate(flightDate)} · 0.2 m`,
+            attribution: [
+                { text: 'Source: IGN – BD ORTHO®', href: IGN_DATASET },
+                `, aerial photo of ${day}/${month}/${year}, `,
+                { text: 'Licence Ouverte Etalab 2.0', href: ETALAB_LICENCE }
+            ]
+        };
+    }
+
+    // Writes the footer credits. Each part is plain text or { text, href } for a link.
+    function setAttribution(groups) {
+        const footer = document.getElementById('attribution');
+        footer.replaceChildren();
+        groups.forEach((group, index) => {
+            if (index > 0) {
+                footer.appendChild(document.createTextNode(' | '));
+            }
+            [].concat(group).forEach((part) => {
+                if (typeof part === 'string') {
+                    footer.appendChild(document.createTextNode(part));
+                    return;
+                }
+                const link = document.createElement('a');
+                link.textContent = part.text;
+                link.href = part.href;
+                link.target = '_blank';
+                link.rel = 'noopener';
+                footer.appendChild(link);
+            });
+        });
     }
 
     function rasterStyle(sources, paint) {
@@ -564,18 +618,24 @@
         const groundTruth = (params.get('gt') || 'naip').toLowerCase();
         const naipYear = params.get('naip') || (dataset && dataset.year);
         const vantor = VANTOR_PATTERN.exec(params.get('vantor') || '');
+        const ignDate = params.get('ign') || '';
 
         const validTruth = (groundTruth === 'naip' && /^\d{4}$/.test(naipYear || '')) ||
-            (groundTruth === 'vantor' && vantor);
+            (groundTruth === 'vantor' && vantor) ||
+            (groundTruth === 'ign' && DATE_PATTERN.test(ignDate));
         if (!dataset || !view || !validTruth) {
             showError('This link needs a dataset ID, a ground-truth source and a map position, ' + EXAMPLES);
             return;
         }
 
+        const truthName = { naip: 'NAIP aerial', vantor: 'Vantor', ign: 'IGN BD ORTHO®' }[groundTruth];
+        // Copernicus legal notice: modified Sentinel data must carry this notice with the data year.
+        const baseCredits = [`Contains modified Copernicus Sentinel data ${dataset.year}`, 'S2DR3 © Gamma Earth'];
+
         setLabel('label-s2', 'Sentinel-2', `${dataset.date} · 10 m`);
         setLabel('label-s2dr', 'S2DR3', `${dataset.date} · 1 m`);
-        setLabel('label-truth', groundTruth === 'naip' ? 'NAIP aerial' : 'Vantor', 'loading…');
-        document.getElementById('attribution').textContent = '© ESA | © Gamma Earth';
+        setLabel('label-truth', truthName, 'loading…');
+        setAttribution(baseCredits);
 
         mapboxgl.accessToken = 'pk.eyJ1IjoiZ2lyaXNocGFsbGFnYXR0aSIsImEiOiJja2h6NGVuc20wYndjMnlxaDExbzlsa3B2In0.e94ZfcoPleAA2nqjeX10ag';
 
@@ -593,11 +653,15 @@
 
         let truth;
         try {
-            truth = groundTruth === 'naip'
-                ? await naipSource(naipYear, view.center)
-                : await vantorSource(vantor[1], vantor[2]);
+            if (groundTruth === 'naip') {
+                truth = await naipSource(naipYear, view.center);
+            } else if (groundTruth === 'vantor') {
+                truth = await vantorSource(vantor[1], vantor[2]);
+            } else {
+                truth = await ignSource(ignDate);
+            }
         } catch (err) {
-            setLabel('label-truth', groundTruth === 'naip' ? 'NAIP aerial' : 'Vantor', 'not available');
+            setLabel('label-truth', truthName, 'not available');
             const message = document.getElementById('truth-message');
             message.textContent = `The ground-truth imagery could not be loaded (${err.message}). Please check the link or try again later.`;
             message.style.display = 'flex';
@@ -605,7 +669,7 @@
         }
 
         setLabel('label-truth', truth.title, truth.detail);
-        document.getElementById('attribution').textContent = `© ESA | © Gamma Earth | ${truth.attribution}`;
+        setAttribution(baseCredits.concat([truth.attribution]));
 
         await whenStyleLoaded(truthMap);
         const style = rasterStyle(truth.sources);
